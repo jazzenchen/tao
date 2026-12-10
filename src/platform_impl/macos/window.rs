@@ -23,9 +23,9 @@ use objc2::{
   DefinedClass, MainThreadOnly,
 };
 use objc2_app_kit::{
-  NSEvent, NSEventType, NSResponder, NSWindow, NSWindowButton, NSWindowStyleMask,
+  NSEvent, NSEventType, NSPanel, NSResponder, NSScreen, NSWindow, NSWindowButton, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSObject};
+use objc2_foundation::{MainThreadMarker, NSObject, NSRect};
 use std::{cell::Cell, collections::VecDeque, os::raw::c_void};
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,6 +93,100 @@ define_class!(
     }
   }
 );
+
+// Agent HUD patch: a window created inside `with_nonactivating_panel` is a
+// nonactivating `NSPanel`. It has TaoWindow's ivars and overrides, never becomes
+// main, keeps its frame where it is put, and gives up the text focus it was
+// lent when it stops being key. `super(self)` is lexical here (NSPanel), so a
+// runtime subclass AppKit or KVO puts above it cannot make a send recurse.
+define_class!(
+  #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+  #[thread_kind = MainThreadOnly]
+  #[name = "TaoNonactivatingPanel"]
+  #[ivars = WindowState]
+  #[derive(Debug)]
+  pub(super) struct TaoNonactivatingPanel;
+
+  impl TaoNonactivatingPanel {
+    #[unsafe(method(setStyleMask:))]
+    fn set_style_mask(&self, mask: NSWindowStyleMask) {
+      unsafe {
+        let _: () = msg_send![super(self), setStyleMask: mask];
+        if let Some(button) = self.standardWindowButton(NSWindowButton::ZoomButton) {
+          button.setEnabled(self.ivars().maximizable.get());
+        }
+      }
+    }
+
+    #[unsafe(method(canBecomeMainWindow))]
+    fn can_become_main_window(&self) -> bool {
+      false
+    }
+
+    #[unsafe(method(canBecomeKeyWindow))]
+    fn can_become_key_window(&self) -> bool {
+      self.ivars().focusable.get()
+    }
+
+    #[unsafe(method(constrainFrameRect:toScreen:))]
+    fn constrain_frame_rect(&self, frame: NSRect, _screen: Option<&NSScreen>) -> NSRect {
+      frame
+    }
+
+    #[unsafe(method(resignKeyWindow))]
+    fn resign_key_window(&self) {
+      unsafe {
+        let _: () = msg_send![super(self), resignKeyWindow];
+        if self.ivars().focusable.replace(false) {
+          let _: bool = self.makeFirstResponder(None);
+        }
+      }
+    }
+
+    #[unsafe(method(sendEvent:))]
+    fn send_event(&self, event: &NSEvent) {
+      unsafe {
+        if event.r#type() == NSEventType::LeftMouseDown && self.isMovableByWindowBackground() {
+          self.performWindowDragWithEvent(event);
+        }
+        let _: () = msg_send![super(self), sendEvent: event];
+      }
+    }
+  }
+);
+
+/// The state of a window Tao created, whichever of its two classes it is.
+pub(super) fn window_state(window: &NSWindow) -> &WindowState {
+  if let Some(panel) = window.downcast_ref::<TaoNonactivatingPanel>() {
+    return panel.ivars();
+  }
+  window
+    .downcast_ref::<TaoWindow>()
+    .expect("Tao creates every window as TaoWindow or TaoNonactivatingPanel")
+    .ivars()
+}
+
+std::thread_local! {
+  static NONACTIVATING_PANEL_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with `PlatformSpecificWindowBuilderAttributes::default().nonactivating_panel`
+/// set to `true` for any `WindowBuilder` created on the current thread during `f`.
+pub fn with_nonactivating_panel<T>(f: impl FnOnce() -> T) -> T {
+  struct Reset(bool);
+  impl Drop for Reset {
+    fn drop(&mut self) {
+      NONACTIVATING_PANEL_SCOPE.with(|cell| cell.set(self.0));
+    }
+  }
+  let previous = NONACTIVATING_PANEL_SCOPE.with(|cell| cell.replace(true));
+  let _reset = Reset(previous);
+  f()
+}
+
+pub(super) fn nonactivating_panel_scope() -> bool {
+  NONACTIVATING_PANEL_SCOPE.with(|cell| cell.get())
+}
 
 pub struct Window {
   delegate: MainThreadBound<Retained<WindowDelegate>>,
@@ -651,5 +745,19 @@ impl Drop for Window {
     self
       .delegate
       .get_on_main(|delegate| autoreleasepool(|_| delegate.close()));
+  }
+}
+
+#[cfg(test)]
+mod nonactivating_panel_tests {
+  use super::super::PlatformSpecificWindowBuilderAttributes;
+  use super::with_nonactivating_panel;
+
+  #[test]
+  fn nonactivating_panel_scope_applies_only_within_closure() {
+    assert!(!PlatformSpecificWindowBuilderAttributes::default().nonactivating_panel);
+    let inside = with_nonactivating_panel(PlatformSpecificWindowBuilderAttributes::default);
+    assert!(inside.nonactivating_panel);
+    assert!(!PlatformSpecificWindowBuilderAttributes::default().nonactivating_panel);
   }
 }

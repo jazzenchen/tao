@@ -63,7 +63,10 @@ use super::{
   event::{EventProxy, EventWrapper},
   ffi::{id, nil},
   view::{reapply_traffic_light_inset, TaoView},
-  window::{get_window_id, Id, TaoWindow, WindowState},
+  window::{
+    get_window_id, nonactivating_panel_scope, window_state, Id, TaoNonactivatingPanel, TaoWindow,
+    WindowState,
+  },
 };
 
 #[non_exhaustive]
@@ -75,6 +78,8 @@ pub enum Parent {
 
 #[derive(Clone)]
 pub struct PlatformSpecificWindowBuilderAttributes {
+  /// Agent HUD patch: create the window as a nonactivating `NSPanel`.
+  pub nonactivating_panel: bool,
   pub parent: Parent,
   pub movable_by_window_background: bool,
   pub titlebar_transparent: bool,
@@ -94,6 +99,7 @@ impl Default for PlatformSpecificWindowBuilderAttributes {
   #[inline]
   fn default() -> Self {
     Self {
+      nonactivating_panel: nonactivating_panel_scope(),
       parent: Parent::None,
       movable_by_window_background: false,
       titlebar_transparent: false,
@@ -143,7 +149,7 @@ unsafe fn create_view(
 fn create_window(
   attrs: &WindowAttributes,
   pl_attrs: &PlatformSpecificWindowBuilderAttributes,
-) -> Retained<TaoWindow> {
+) -> Retained<NSWindow> {
   unsafe {
     let mtm = MainThreadMarker::new_unchecked();
     let _pool = NSAutoreleasePool::new();
@@ -227,14 +233,31 @@ fn create_window(
       focusable: Cell::new(attrs.focusable),
       maximizable: Cell::new(attrs.maximizable),
     };
-    let ns_window = TaoWindow::alloc(mtm).set_ivars(state);
-    let ns_window: Retained<TaoWindow> = msg_send![
-      super(ns_window),
-      initWithContentRect: frame,
-      styleMask: masks,
-      backing: NSBackingStoreType::Buffered,
-      defer: false,
-    ];
+    let ns_window: Retained<NSWindow> = if pl_attrs.nonactivating_panel {
+      masks |= NSWindowStyleMask::NonactivatingPanel;
+      let panel = TaoNonactivatingPanel::alloc(mtm).set_ivars(state);
+      let panel: Retained<TaoNonactivatingPanel> = msg_send![
+        super(panel),
+        initWithContentRect: frame,
+        styleMask: masks,
+        backing: NSBackingStoreType::Buffered,
+        defer: false,
+      ];
+      panel.setHidesOnDeactivate(false);
+      panel.setBecomesKeyOnlyIfNeeded(true);
+      panel.setFloatingPanel(true);
+      Retained::into_super(Retained::into_super(panel))
+    } else {
+      let ns_window = TaoWindow::alloc(mtm).set_ivars(state);
+      let ns_window: Retained<TaoWindow> = msg_send![
+        super(ns_window),
+        initWithContentRect: frame,
+        styleMask: masks,
+        backing: NSBackingStoreType::Buffered,
+        defer: false,
+      ];
+      Retained::into_super(ns_window)
+    };
 
     let title = NSString::from_str(&attrs.title);
     ns_window.setReleasedWhenClosed(false);
@@ -378,9 +401,9 @@ pub(super) fn set_ns_theme(theme: Option<Theme>) {
 }
 
 pub(super) struct State {
-  pub(super) ns_window: Retained<TaoWindow>, // never changes
-  pub(super) ns_view: Retained<TaoView>,     // never changes
-  input_context: IdRef,                      // never changes
+  pub(super) ns_window: Retained<NSWindow>, // never changes
+  pub(super) ns_view: Retained<TaoView>,    // never changes
+  input_context: IdRef,                     // never changes
   resizable: Cell<bool>,
   pub(super) fullscreen: RefCell<Option<Fullscreen>>,
   // This is true between windowWillEnterFullScreen and windowDidEnterFullScreen
@@ -626,7 +649,9 @@ impl WindowDelegate {
 
   #[inline]
   pub fn set_focusable(&self, focusable: bool) {
-    self.ivars().ns_window.ivars().focusable.set(focusable);
+    window_state(&self.ivars().ns_window)
+      .focusable
+      .set(focusable);
   }
 
   #[inline]
@@ -757,7 +782,9 @@ impl WindowDelegate {
 
   #[inline]
   pub fn set_maximizable(&self, maximizable: bool) {
-    self.ivars().ns_window.ivars().maximizable.set(maximizable);
+    window_state(&self.ivars().ns_window)
+      .maximizable
+      .set(maximizable);
     unsafe {
       if let Some(button) = self
         .window()
@@ -1034,7 +1061,7 @@ impl WindowDelegate {
       {
         button.isEnabled()
       } else {
-        self.ivars().ns_window.ivars().maximizable.get()
+        window_state(&self.ivars().ns_window).maximizable.get()
       }
     }
   }
@@ -1640,7 +1667,7 @@ impl WindowDelegate {
 
     self.ivars().previous_scale_factor.set(scale_factor);
     let wrapper = EventWrapper::EventProxy(EventProxy::DpiChangedProxy {
-      ns_window: self.ivars().ns_window.clone().into_super(),
+      ns_window: self.ivars().ns_window.clone(),
       suggested_size: self.view_size(),
       scale_factor,
     });

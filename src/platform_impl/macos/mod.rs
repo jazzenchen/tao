@@ -30,7 +30,7 @@ pub use self::{
   keycode::{keycode_from_scancode, keycode_to_scancode},
   monitor::{MonitorHandle, VideoMode},
   progress_bar::set_progress_indicator,
-  window::{Id as WindowId, Window},
+  window::{with_nonactivating_panel, Id as WindowId, Window},
   window_delegate::{Parent, PlatformSpecificWindowBuilderAttributes},
 };
 use crate::event::DeviceId as RootDeviceId;
